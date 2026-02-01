@@ -30,4 +30,6 @@ RUN chmod +x /usr/local/bin/wait-for-mysql.sh
 EXPOSE 3000
 
 # Wait for mysql then start the server
-CMD ["/bin/sh", "-c", "/usr/local/bin/wait-for-mysql.sh && npm run start"]
+# after building your app
+CMD ["node", "dist/server/node-build.cjs"]
+
