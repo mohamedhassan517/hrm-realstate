@@ -1,15 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { DollarSign, ArrowUp, ArrowDown, Plus, Menu } from "lucide-react";
+import { DollarSign, ArrowUp, ArrowDown, Plus } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "@/providers/AuthProvider";
 import UserManagement from "@/components/users/UserManagement";
 import { toast } from "sonner";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   approveTransaction,
   createInventoryItem,
@@ -63,7 +57,6 @@ export default function AccountingSystem() {
     amount: "",
     description: "",
     date: today(),
-    projectId: "",
   }));
   const [newItem, setNewItem] = useState({
     name: "",
@@ -137,11 +130,7 @@ export default function AccountingSystem() {
       .filter((t) => t.type === "revenue")
       .reduce((a, b) => a + b.amount, 0);
     const exp = transactions
-      .filter(
-        (t) =>
-          (t.type === "expense" || t.type === "salaries") &&
-          !String(t.description || "").startsWith("[INV-RECEIPT]")
-      )
+      .filter((t) => t.type === "expense" || t.type === "salaries")
       .reduce((a, b) => a + b.amount, 0);
     return { revenue: rev, expenses: exp, profit: rev - exp };
   }, [transactions]);
@@ -165,11 +154,10 @@ export default function AccountingSystem() {
         description: quick.description,
         amount,
         approved,
-        projectId: quick.projectId || null,
         createdBy: user?.id ?? null,
       });
       setTransactions((prev) => [transaction, ...prev]);
-      setQuick({ type: "revenue", amount: "", description: "", date: today(), projectId: "" });
+      setQuick({ type: "revenue", amount: "", description: "", date: today() });
       toast.success("تمت إضافة المعاملة");
     } catch (error) {
       const message =
@@ -462,64 +450,41 @@ export default function AccountingSystem() {
           <h1 className="text-2xl font-extrabold">لوحة التحكم</h1>
           <p className="text-slate-500 text-sm">نظام محاسبة عقاري</p>
         </div>
-        {(() => {
-          const tabs: (typeof active)[] = ["dashboard", "inventory", "projects"];
-          if (isManager || isAccountant) tabs.splice(1, 0, "transactions");
-          if (isManager || isAccountant) tabs.push("reports");
-          if (isManager) tabs.push("users");
-          const labelFor = (tab: typeof active) =>
-            tab === "dashboard"
-              ? "لوحة التحكم"
-              : tab === "transactions"
-                ? "المعاملات"
-                : tab === "inventory"
-                  ? "المخزون"
-                  : tab === "projects"
-                    ? "العقارات"
-                    : tab === "reports"
-                      ? "التقارير"
-                      : "المستخدمون";
-          return (
-            <div className="flex w-full items-center justify-center md:w-auto md:justify-end">
-              <div className="md:hidden">
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <button className="inline-flex items-center gap-2 rounded-full border px-3 py-2 text-center border-indigo-300 text-indigo-700">
-                      <Menu className="h-4 w-4" />
-                      القائمة
-                    </button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="start">
-                    {tabs.map((tab) => (
-                      <DropdownMenuItem
-                        key={tab}
-                        onClick={() => setActive(tab)}
-                        className={active === tab ? "bg-accent" : ""}
-                      >
-                        {labelFor(tab)}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </div>
-              <div className="hidden md:flex flex-wrap gap-2 justify-center sm:justify-start md:w-auto md:justify-end">
-                {tabs.map((tab) => (
-                  <button
-                    key={tab}
-                    onClick={() => setActive(tab)}
-                    className={`rounded-full border px-3 py-2 text-center transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                      active === tab
-                        ? "bg-gradient-to-r from-indigo-600 to-violet-600 text-white border-transparent"
-                        : "border-indigo-300 text-indigo-700"
-                    }`}
-                  >
-                    {labelFor(tab)}
-                  </button>
-                ))}
-              </div>
-            </div>
-          );
-        })()}
+        <div className="flex w-full flex-wrap gap-2 justify-center sm:justify-start md:w-auto md:justify-end">
+          {(() => {
+            const tabs: (typeof active)[] = [
+              "dashboard",
+              "inventory",
+              "projects",
+            ];
+            if (isManager || isAccountant) tabs.splice(1, 0, "transactions");
+            if (isManager || isAccountant) tabs.push("reports");
+            if (isManager) tabs.push("users");
+            return tabs.map((tab) => (
+              <button
+                key={tab}
+                onClick={() => setActive(tab)}
+                className={`w-full rounded-full border px-3 py-2 text-center transition sm:w-auto disabled:cursor-not-allowed disabled:opacity-50 ${
+                  active === tab
+                    ? "bg-gradient-to-r from-indigo-600 to-violet-600 text-white border-transparent"
+                    : "border-indigo-300 text-indigo-700"
+                }`}
+              >
+                {tab === "dashboard"
+                  ? "لوحة التحكم"
+                  : tab === "transactions"
+                    ? "المعاملات"
+                    : tab === "inventory"
+                      ? "المخزون"
+                      : tab === "projects"
+                        ? "العقارات"
+                        : tab === "reports"
+                          ? "التقارير"
+                          : "المستخدمون"}
+              </button>
+            ));
+          })()}
+        </div>
       </div>
 
       {active === "dashboard" && (
@@ -599,20 +564,6 @@ export default function AccountingSystem() {
                   setQuick({ ...quick, description: e.target.value })
                 }
               />
-              <select
-                className="w-full rounded-md border-2 border-slate-200 focus:border-indigo-500 outline-none px-3 py-2 sm:col-span-2 xl:col-span-1"
-                value={quick.projectId}
-                onChange={(e) =>
-                  setQuick({ ...quick, projectId: e.target.value })
-                }
-              >
-                <option value="">(بدون مشروع)</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
             </div>
             <div className="mt-3 flex items-center gap-2">
               <button
@@ -630,7 +581,6 @@ export default function AccountingSystem() {
                     amount: "",
                     description: "",
                     date: today(),
-                    projectId: "",
                   })
                 }
                 className="rounded-md border px-3 py-2 bg-white"
@@ -673,12 +623,6 @@ export default function AccountingSystem() {
                       >
                         {t.type === "revenue" ? "إيراد" : t.type === "salaries" ? "المرتبات" : "مصروف"}
                       </span>
-                    </td>
-                    <td className="px-3 py-2 text-xs text-slate-500">
-                      {t.projectId
-                        ? projects.find((p) => p.id === t.projectId)?.name ??
-                          "-"
-                        : "-"}
                     </td>
                     <td className="px-3 py-2">{t.description}</td>
                     <td className="px-3 py-2">

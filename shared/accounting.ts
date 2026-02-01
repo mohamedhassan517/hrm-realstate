@@ -7,7 +7,6 @@ export interface Transaction {
   description: string;
   amount: number;
   approved: boolean;
-  projectId?: string | null;
   createdBy?: string | null;
   createdAt?: string | null;
 }
@@ -79,7 +78,6 @@ export interface ProjectSale {
   terms?: string | null;
   area?: string | null;
   paymentMethod?: string | null;
-  downPayment?: number | null;
 }
 
 export interface ProjectSnapshot {
@@ -104,7 +102,6 @@ export interface TransactionCreateInput {
   description: string;
   amount: number;
   approved: boolean;
-  projectId?: string | null;
   createdBy?: string | null;
 }
 

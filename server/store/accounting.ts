@@ -24,6 +24,7 @@ import {
 } from "@shared/accounting";
 import {
   getInitializedMysqlPool,
+  getMysqlPool,
   type DatabaseConnection,
 } from "../lib/mysql";
 
@@ -34,7 +35,6 @@ interface TransactionRow extends RowDataPacket {
   description: string;
   amount: number | string;
   approved: number | boolean;
-  project_id: string | null;
   created_by: string | null;
   created_at: string | Date | null;
 }
@@ -191,7 +191,6 @@ function mapTransactionRow(row: TransactionRow): Transaction {
     description: row.description,
     amount: asNumber(row.amount),
     approved: asBoolean(row.approved),
-    projectId: row.project_id ?? null,
     createdBy: row.created_by ?? null,
     createdAt: formatTimestamp(row.created_at),
   };
@@ -256,7 +255,6 @@ function mapProjectSaleRow(row: ProjectSaleRow): ProjectSale {
     terms: row.terms,
     area: row.area ?? null,
     paymentMethod: row.payment_method ?? null,
-    downPayment: asNumber(row.down_payment),
   };
 }
 
@@ -317,21 +315,17 @@ function addMonthsISO(start: string, months: number): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-async function createInstallmentsForSale(
-  params: {
-    projectId: string;
-    saleId: string;
-    unitNo: string;
-    buyer: string;
-    monthlyAmount: number;
-    months: number;
-    firstDueDate: string;
-  },
-  conn?: DatabaseConnection,
-): Promise<Installment[]> {
+function createInstallmentsForSale(params: {
+  projectId: string;
+  saleId: string;
+  unitNo: string;
+  buyer: string;
+  monthlyAmount: number;
+  months: number;
+  firstDueDate: string;
+}): Installment[] {
   const list: Installment[] = [];
-  const pool = conn ? null : await getInitializedMysqlPool();
-
+  const pool = getMysqlPool();
   for (let i = 0; i < params.months; i++) {
     const id = crypto.randomUUID();
     const dueDate = addMonthsISO(params.firstDueDate, i);
@@ -347,43 +341,30 @@ async function createInstallmentsForSale(
       paidAt: null,
     };
     list.push(inst);
-    
-    // persist to fallback store
+    // persist to fallback store and DB if available
     fallbackStore.installments.set(id, inst);
-
-    // persist to DB
-    if (conn) {
-      await conn.query(
-        `INSERT INTO project_installments (id, project_id, sale_id, unit_no, buyer, amount, due_date, paid, paid_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)`,
-        [
-          id,
-          params.projectId,
-          params.saleId,
-          params.unitNo,
-          params.buyer,
-          params.monthlyAmount,
-          dueDate,
-        ],
-      );
-    } else if (pool) {
-      try {
-        await pool.query(
-          `INSERT INTO project_installments (id, project_id, sale_id, unit_no, buyer, amount, due_date, paid, paid_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)`,
-          [
-            id,
-            params.projectId,
-            params.saleId,
-            params.unitNo,
-            params.buyer,
-            params.monthlyAmount,
-            dueDate,
-          ],
-        );
-      } catch (err) {
-        console.error("Failed to persist installment", err);
-      }
+    if (pool) {
+      // fire-and-forget insert; it's OK if it fails, fallback exists
+      void (async () => {
+        try {
+          await pool.query(
+            `INSERT INTO project_installments (id, project_id, sale_id, unit_no, buyer, amount, due_date, paid, paid_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)`,
+            [
+              id,
+              params.projectId,
+              params.saleId,
+              params.unitNo,
+              params.buyer,
+              params.monthlyAmount,
+              dueDate,
+            ],
+          );
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.error("Failed to persist installment", err);
+        }
+      })();
     }
   }
   return list.sort((a, b) =>
@@ -402,7 +383,7 @@ function getProjectInstallments(projectId: string): Installment[] {
 export async function getProjectInstallmentsDb(
   projectId: string,
 ): Promise<Installment[]> {
-  const pool = await getInitializedMysqlPool();
+  const pool = getMysqlPool();
   if (!pool) return getProjectInstallments(projectId);
   try {
     const [rows] = await pool.query<any[]>(
@@ -434,7 +415,7 @@ export async function getDueInstallments(
   asOfDate?: string,
 ): Promise<Installment[]> {
   const date = asOfDate ?? new Date().toISOString().slice(0, 10);
-  const pool = await getInitializedMysqlPool();
+  const pool = getMysqlPool();
   if (!pool) {
     // fallback: use in-memory installments
     return [...fallbackStore.installments.values()]
@@ -478,7 +459,7 @@ export async function createInstallmentReminder(
   installmentId: string,
   note?: string | null,
 ): Promise<void> {
-  const pool = await getInitializedMysqlPool();
+  const pool = getMysqlPool();
   if (!pool) {
     // fallback: just log to console
     // eslint-disable-next-line no-console
@@ -509,17 +490,16 @@ async function insertTransactionDb(
     input.description,
     input.amount,
     input.approved ? 1 : 0,
-    input.projectId ?? null,
     input.createdBy ?? null,
   ];
   if (conn) {
     await conn.query(
-      `INSERT INTO transactions (id, date, type, description, amount, approved, project_id, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO transactions (id, date, type, description, amount, approved, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       params,
     );
     const [rows] = await conn.query<TransactionRow[]>(
-      `SELECT id, date, type, description, amount, approved, project_id, created_by, created_at
+      `SELECT id, date, type, description, amount, approved, created_by, created_at
        FROM transactions WHERE id = ? LIMIT 1`,
       [id],
     );
@@ -528,12 +508,12 @@ async function insertTransactionDb(
   const pool = await getInitializedMysqlPool();
   if (!pool) throw new Error("MySQL not configured");
   await pool.query(
-    `INSERT INTO transactions (id, date, type, description, amount, approved, project_id, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO transactions (id, date, type, description, amount, approved, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     params,
   );
   const [rows] = await pool.query<TransactionRow[]>(
-    `SELECT id, date, type, description, amount, approved, project_id, created_by, created_at
+    `SELECT id, date, type, description, amount, approved, created_by, created_at
      FROM transactions WHERE id = ? LIMIT 1`,
     [id],
   );
@@ -548,7 +528,6 @@ function createTransactionFallback(input: TransactionCreateInput): Transaction {
     description: input.description,
     amount: input.amount,
     approved: input.approved,
-    projectId: input.projectId ?? null,
     createdBy: input.createdBy ?? null,
     createdAt: new Date().toISOString(),
   };
@@ -563,7 +542,7 @@ export async function getAccountingSnapshot(): Promise<AccountingSnapshot> {
   }
 
   const [transactionRows] = await pool.query<TransactionRow[]>(
-    `SELECT id, date, type, description, amount, approved, project_id, created_by, created_at
+    `SELECT id, date, type, description, amount, approved, created_by, created_at
      FROM transactions
      ORDER BY date DESC, created_at DESC`,
   );
@@ -588,7 +567,7 @@ export async function getAccountingSnapshot(): Promise<AccountingSnapshot> {
      ORDER BY date DESC, created_at DESC`,
   );
   const [saleRows] = await pool.query<ProjectSaleRow[]>(
-    `SELECT id, project_id, unit_no, buyer, price, date, terms, area, payment_method, down_payment, created_at
+    `SELECT id, project_id, unit_no, buyer, price, date, terms, area, payment_method, created_at
      FROM project_sales
      ORDER BY date DESC, created_at DESC`,
   );
@@ -624,7 +603,7 @@ export async function approveTransaction(id: string): Promise<Transaction> {
   }
   await pool.query(`UPDATE transactions SET approved = 1 WHERE id = ?`, [id]);
   const [rows] = await pool.query<TransactionRow[]>(
-    `SELECT id, date, type, description, amount, approved, project_id, created_by, created_at
+    `SELECT id, date, type, description, amount, approved, created_by, created_at
      FROM transactions WHERE id = ? LIMIT 1`,
     [id],
   );
@@ -724,7 +703,7 @@ export async function recordInventoryReceipt(
     const transaction = createTransactionFallback({
       date: input.date,
       type: "expense",
-      description: `[INV-RECEIPT] شراء ${item.name} من ${input.supplier} (${input.qty} ${item.unit} × ${input.unitPrice})`,
+      description: `شراء ${item.name} من ${input.supplier} (${input.qty} ${item.unit} × ${input.unitPrice})`,
       amount: movement.total,
       approved: input.approved,
       createdBy: input.createdBy ?? null,
@@ -770,7 +749,7 @@ export async function recordInventoryReceipt(
       {
         date: input.date,
         type: "expense",
-        description: `[INV-RECEIPT] شراء ${base.name} من ${input.supplier} (${input.qty} ${base.unit} × ${input.unitPrice})`,
+        description: `شراء ${base.name} من ${input.supplier} (${input.qty} ${base.unit} × ${input.unitPrice})`,
         amount: total,
         approved: input.approved,
         createdBy: input.createdBy ?? null,
@@ -821,7 +800,7 @@ export async function recordInventoryIssue(
     const transaction = createTransactionFallback({
       date: input.date,
       type: "expense",
-      description: `[INV-ISSUE] صرف ${item.name} لمشروع ${input.project} (${input.qty} ${item.unit} × ${input.unitPrice})`,
+      description: `صرف ${item.name} لمشروع ${input.project} (${input.qty} ${item.unit} × ${input.unitPrice})`,
       amount: movement.total,
       approved: input.approved,
       createdBy: input.createdBy ?? null,
@@ -869,7 +848,7 @@ export async function recordInventoryIssue(
       {
         date: input.date,
         type: "expense",
-        description: `[INV-ISSUE] صرف ${base.name} لمشروع ${input.project} (${input.qty} ${base.unit} × ${input.unitPrice})`,
+        description: `صرف ${base.name} لمشروع ${input.project} (${input.qty} ${base.unit} × ${input.unitPrice})`,
         amount: total,
         approved: input.approved,
         createdBy: input.createdBy ?? null,
@@ -967,7 +946,7 @@ export async function getProjectSnapshot(
     [id],
   );
   const [saleRows] = await pool.query<ProjectSaleRow[]>(
-    `SELECT id, project_id, unit_no, buyer, price, date, terms, area, payment_method, down_payment, created_at
+    `SELECT id, project_id, unit_no, buyer, price, date, terms, area, payment_method, created_at
      FROM project_sales
      WHERE project_id = ?
      ORDER BY date DESC, created_at DESC`,
@@ -1012,12 +991,6 @@ export async function deleteProject(id: string): Promise<void> {
     if (!fallbackStore.projects.delete(id)) {
       throw new Error("Project not found");
     }
-    // Delete related transactions
-    for (const t of [...fallbackStore.transactions.values()]) {
-      if (t.projectId === id) {
-        fallbackStore.transactions.delete(t.id);
-      }
-    }
     for (const cost of [...fallbackStore.costs.values()]) {
       if (cost.projectId === id) {
         fallbackStore.costs.delete(cost.id);
@@ -1034,28 +1007,12 @@ export async function deleteProject(id: string): Promise<void> {
   try {
     await conn.beginTransaction();
     const [projects] = await conn.query<ProjectRow[]>(
-      `SELECT id, name FROM projects WHERE id = ? LIMIT 1`,
+      `SELECT id FROM projects WHERE id = ? LIMIT 1`,
       [id],
     );
     if (!projects.length) {
       throw new Error("Project not found");
     }
-    const project = projects[0];
-
-    // Delete related transactions (by project_id or description fallback)
-    await conn.query(`DELETE FROM transactions WHERE project_id = ?`, [id]);
-    
-    // Fallback: Delete transactions by description for legacy data
-    await conn.query(
-      `DELETE FROM transactions 
-       WHERE project_id IS NULL 
-       AND (
-         description LIKE CONCAT('%لمشروع ', ?, '%') 
-         OR description LIKE CONCAT('%من مشروع ', ?, '%')
-       )`,
-      [project.name, project.name],
-    );
-
     await conn.query(`DELETE FROM project_sales WHERE project_id = ?`, [id]);
     await conn.query(`DELETE FROM project_costs WHERE project_id = ?`, [id]);
     await conn.query(`DELETE FROM projects WHERE id = ?`, [id]);
@@ -1091,7 +1048,6 @@ export async function createProjectCost(
       description: `تكلفة ${projectCostTypeLabel(input.type, customTypeLabel)} لمشروع ${input.projectName}`,
       amount: input.amount,
       approved: input.approved,
-      projectId: input.projectId,
       createdBy: input.createdBy ?? null,
     });
     return { cost, transaction };
@@ -1120,7 +1076,6 @@ export async function createProjectCost(
         description: `تكلفة ${projectCostTypeLabel(input.type, customTypeLabel)} لمشروع ${input.projectName}`,
         amount: input.amount,
         approved: input.approved,
-        projectId: input.projectId,
         createdBy: input.createdBy ?? null,
       },
       conn,
@@ -1150,7 +1105,6 @@ export async function createProjectSale(
       terms: input.terms ?? null,
       area: input.area ?? null,
       paymentMethod: input.paymentMethod ?? null,
-      downPayment: input.downPayment ?? null,
     };
     fallbackStore.sales.set(sale.id, sale);
     const hasPlan = Boolean(
@@ -1167,12 +1121,11 @@ export async function createProjectSale(
         : `بيع وحدة ${input.unitNo} من مشروع ${input.projectName} إلى ${input.buyer}`,
       amount: immediateAmount,
       approved: input.approved,
-      projectId: input.projectId,
       createdBy: input.createdBy ?? null,
     });
     let installments: Installment[] | undefined;
     if (hasPlan) {
-      installments = await createInstallmentsForSale({
+      installments = createInstallmentsForSale({
         projectId: input.projectId,
         saleId: sale.id,
         unitNo: input.unitNo,
@@ -1189,8 +1142,8 @@ export async function createProjectSale(
     await conn.beginTransaction();
     const id = crypto.randomUUID();
     await conn.query(
-      `INSERT INTO project_sales (id, project_id, unit_no, buyer, price, date, terms, area, payment_method, down_payment)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO project_sales (id, project_id, unit_no, buyer, price, date, terms, area, payment_method)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.projectId,
@@ -1201,11 +1154,10 @@ export async function createProjectSale(
         input.terms || null,
         input.area || null,
         input.paymentMethod || null,
-        input.downPayment ?? null,
       ],
     );
     const [rows] = await conn.query<ProjectSaleRow[]>(
-      `SELECT id, project_id, unit_no, buyer, price, date, terms, area, payment_method, down_payment, created_at
+      `SELECT id, project_id, unit_no, buyer, price, date, terms, area, payment_method, created_at
        FROM project_sales WHERE id = ? LIMIT 1`,
       [id],
     );
@@ -1224,14 +1176,13 @@ export async function createProjectSale(
           : `بيع وحدة ${input.unitNo} من مشروع ${input.projectName} إلى ${input.buyer}`,
         amount: immediateAmount,
         approved: input.approved,
-        projectId: input.projectId,
         createdBy: input.createdBy ?? null,
       },
       conn,
     );
     let installments: Installment[] | undefined;
     if (hasPlan) {
-      installments = await createInstallmentsForSale({
+      installments = createInstallmentsForSale({
         projectId: input.projectId,
         saleId: id,
         unitNo: input.unitNo,
@@ -1239,7 +1190,7 @@ export async function createProjectSale(
         monthlyAmount: Number(input.monthlyAmount),
         months: Number(input.months),
         firstDueDate: String(input.firstDueDate),
-      }, conn);
+      });
     }
     await conn.commit();
     return { sale: mapProjectSaleRow(rows[0]), transaction, installments };
@@ -1268,105 +1219,29 @@ export async function payInstallment(params: {
   approved: boolean;
   createdBy?: string | null;
 }): Promise<{ installment: Installment; transaction: Transaction }> {
-  const pool = await getInitializedMysqlPool();
-  if (!pool) {
-    const inst = fallbackStore.installments.get(params.id);
-    if (!inst) throw new Error("Installment not found");
-    if (inst.paid)
-      return {
-        installment: inst,
-        transaction: await createTransaction({
-          date: params.date,
-          type: "revenue",
-          description: `سداد قسط وحدة ${inst.unitNo} من ${inst.buyer}`,
-          amount: inst.amount,
-          approved: params.approved,
-          projectId: inst.projectId,
-          createdBy: params.createdBy ?? null,
-        }),
-      };
-    const updated: Installment = { ...inst, paid: true, paidAt: params.date };
-    fallbackStore.installments.set(updated.id, updated);
-    const transaction = await createTransaction({
-      date: params.date,
-      type: "revenue",
-      description: `سداد قسط وحدة ${inst.unitNo} من ${inst.buyer}`,
-      amount: inst.amount,
-      approved: params.approved,
-      projectId: inst.projectId,
-      createdBy: params.createdBy ?? null,
-    });
-    return { installment: updated, transaction };
-  }
-
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-
-    const [rows] = await conn.query<RowDataPacket[]>(
-      `SELECT id, project_id, sale_id, unit_no, buyer, amount, due_date, paid, paid_at
-       FROM project_installments WHERE id = ? LIMIT 1`,
-      [params.id],
-    );
-    if (!rows.length) throw new Error("Installment not found");
-    const r = rows[0];
-    const inst: Installment = {
-      id: String(r.id),
-      projectId: String(r.project_id),
-      saleId: String(r.sale_id),
-      unitNo: r.unit_no ?? "",
-      buyer: r.buyer ?? "",
-      amount: Number(r.amount),
-      dueDate: formatDate(r.due_date),
-      paid: Boolean(r.paid),
-      paidAt: formatTimestamp(r.paid_at),
-    };
-
-    if (inst.paid) {
-      const transaction = await insertTransactionDb(
-        {
-          date: params.date,
-          type: "revenue",
-          description: `سداد قسط وحدة ${inst.unitNo} من ${inst.buyer}`,
-          amount: inst.amount,
-          approved: params.approved,
-          projectId: inst.projectId,
-          createdBy: params.createdBy ?? null,
-        },
-        conn,
-      );
-      await conn.commit();
-      return { installment: inst, transaction };
-    }
-
-    await conn.query(
-      `UPDATE project_installments SET paid = 1, paid_at = ? WHERE id = ?`,
-      [params.date, params.id],
-    );
-
-    const transaction = await insertTransactionDb(
-      {
+  const inst = fallbackStore.installments.get(params.id);
+  if (!inst) throw new Error("Installment not found");
+  if (inst.paid)
+    return {
+      installment: inst,
+      transaction: await createTransaction({
         date: params.date,
         type: "revenue",
         description: `سداد قسط وحدة ${inst.unitNo} من ${inst.buyer}`,
         amount: inst.amount,
         approved: params.approved,
-        projectId: inst.projectId,
         createdBy: params.createdBy ?? null,
-      },
-      conn,
-    );
-
-    await conn.commit();
-
-    return {
-      installment: { ...inst, paid: true, paidAt: params.date },
-      transaction,
+      }),
     };
-  } catch (error) {
-    await conn.rollback();
-    throw error;
-  } finally {
-    conn.release();
-  }
+  const updated: Installment = { ...inst, paid: true, paidAt: params.date };
+  fallbackStore.installments.set(updated.id, updated);
+  const transaction = await createTransaction({
+    date: params.date,
+    type: "revenue",
+    description: `سداد قسط وحدة ${inst.unitNo} من ${inst.buyer}`,
+    amount: inst.amount,
+    approved: params.approved,
+    createdBy: params.createdBy ?? null,
+  });
+  return { installment: updated, transaction };
 }
