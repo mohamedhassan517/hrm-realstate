@@ -31,5 +31,5 @@ EXPOSE 3000
 
 # Wait for mysql then start the server
 # after building your app
-CMD ["node", "dist/server/node-build.cjs"]
 
+CMD ["node", "dist/server/node-build.cjs"]
