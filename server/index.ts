@@ -22,6 +22,7 @@ import {
   createProjectCostHandler,
   createProjectHandler,
   createProjectSaleHandler,
+  deleteProjectSaleHandler,
   createTransactionHandler,
   deleteInventoryItemHandler,
   deleteProjectHandler,
@@ -92,6 +93,10 @@ export function createServer() {
   app.delete("/api/accounting/projects/:id", deleteProjectHandler);
   app.post("/api/accounting/projects/:id/costs", createProjectCostHandler);
   app.post("/api/accounting/projects/:id/sales", createProjectSaleHandler);
+  app.delete(
+    "/api/accounting/projects/:id/sales/:saleId",
+    deleteProjectSaleHandler,
+  );
   app.post("/api/accounting/installments/:id/pay", payInstallmentHandler);
   app.get("/api/accounting/installments/due", dueInstallmentsHandler);
   app.post(

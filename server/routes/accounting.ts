@@ -36,6 +36,8 @@ import {
   payInstallment as payInstallmentStore,
   getDueInstallments as getDueInstallmentsStore,
   createInstallmentReminder as createInstallmentReminderStore,
+  deleteProjectSale as deleteProjectSaleStore,
+
 } from "../store/accounting";
 import { getUserByTokenAsync } from "../store/auth";
 import { parseBody } from "../utils/parse-body";
@@ -472,6 +474,26 @@ export const createProjectSaleHandler: RequestHandler = async (req, res) => {
     res.status(201).json(result as ProjectSaleCreateResult);
   } catch (error: any) {
     respondError(res, 400, error?.message || "Failed to create sale");
+  }
+};
+
+export const deleteProjectSaleHandler: RequestHandler = async (req, res) => {
+  const user = await requireAuth(req, res);
+  if (!user) return;
+  if (!canApprove(user)) {
+    respondError(res, 403, "Forbidden");
+    return;
+  }
+  const saleId = req.params.saleId;
+  if (!saleId) {
+    respondError(res, 400, "Missing saleId");
+    return;
+  }
+  try {
+    await deleteProjectSaleStore(saleId);
+    res.status(204).end();
+  } catch (error: any) {
+    respondError(res, 404, error?.message || "Sale not found");
   }
 };
 

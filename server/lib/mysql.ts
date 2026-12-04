@@ -5,6 +5,7 @@ import mysql, {
   type Pool,
   type PoolConnection,
   type RowDataPacket,
+  type ResultSetHeader,
 } from "mysql2/promise";
 import bcrypt from "bcryptjs";
 import Database from "better-sqlite3";
@@ -23,8 +24,10 @@ const DEFAULT_DB_FILENAME = "app.db";
 
 let mysqlPool: Pool | null = null;
 let sqlitePool: SqlitePool | null = null;
+let normalizedPool: DbPool | null = null;
 let sqliteDb: SqliteDatabase | null = null;
 let initializationPromise: Promise<boolean> | null = null;
+let mysqlFailed = false;
 
 export interface SqliteQueryHeader {
   affectedRows: number;
@@ -52,8 +55,27 @@ export interface SqlitePool {
   getConnection(): Promise<SqliteConnection>;
 }
 
+export interface DbPool {
+  readonly isSqlite: boolean;
+  query<T = RowDataPacket[] | SqliteQueryHeader>(
+    sql: string,
+    params?: unknown[],
+  ): Promise<[T, SqliteQueryHeader]>;
+  getConnection(): Promise<DbConnection>;
+}
+
+export interface DbConnection {
+  query<T = RowDataPacket[] | SqliteQueryHeader>(
+    sql: string,
+    params?: unknown[],
+  ): Promise<[T, SqliteQueryHeader]>;
+  beginTransaction(): Promise<void>;
+  commit(): Promise<void>;
+  rollback(): Promise<void>;
+  release(): void;
+}
 export type DatabasePool = Pool | SqlitePool;
-export type DatabaseConnection = PoolConnection | SqliteConnection;
+export type DatabaseConnection = DbConnection;
 
 function hasMysqlConfig() {
   return Boolean(MYSQL_HOST && MYSQL_DATABASE && MYSQL_USER);
@@ -189,6 +211,70 @@ function ensureSqlitePool(): SqlitePool {
   return sqlitePool;
 }
 
+class MysqlPoolAdapter implements DbPool {
+  readonly isSqlite = false as const;
+  constructor(private readonly pool: Pool) {}
+
+  async query<T = RowDataPacket[] | SqliteQueryHeader>(
+    sql: string,
+    params: unknown[] = [],
+  ): Promise<[T, SqliteQueryHeader]> {
+    const [result] = await this.pool.query(sql, params as any);
+    if (Array.isArray(result)) {
+      return [result as T, { affectedRows: 0, insertId: 0 }];
+    }
+    const header: SqliteQueryHeader = {
+      affectedRows: (result as ResultSetHeader).affectedRows ?? 0,
+      insertId: Number((result as ResultSetHeader).insertId ?? 0),
+    };
+    return [header as T, header];
+  }
+
+  async getConnection(): Promise<DbConnection> {
+    const conn = await this.pool.getConnection();
+    return new MysqlConnectionAdapter(conn);
+  }
+}
+
+class MysqlConnectionAdapter implements DbConnection {
+  constructor(private readonly conn: PoolConnection) {}
+
+  async beginTransaction(): Promise<void> {
+    await this.conn.beginTransaction();
+  }
+  async commit(): Promise<void> {
+    await this.conn.commit();
+  }
+  async rollback(): Promise<void> {
+    try {
+      await this.conn.rollback();
+    } catch {
+      // ignore
+    }
+  }
+  release(): void {
+    try {
+      this.conn.release();
+    } catch {
+      // ignore
+    }
+  }
+  async query<T = RowDataPacket[] | SqliteQueryHeader>(
+    sql: string,
+    params: unknown[] = [],
+  ): Promise<[T, SqliteQueryHeader]> {
+    const [result] = await this.conn.query(sql, params as any);
+    if (Array.isArray(result)) {
+      return [result as T, { affectedRows: 0, insertId: 0 }];
+    }
+    const header: SqliteQueryHeader = {
+      affectedRows: (result as ResultSetHeader).affectedRows ?? 0,
+      insertId: Number((result as ResultSetHeader).insertId ?? 0),
+    };
+    return [header as T, header];
+  }
+}
+
 function getSqliteDb(): SqliteDatabase {
   if (!sqliteDb) {
     ensureSqlitePool();
@@ -225,8 +311,10 @@ function ensureSqliteSchema(db: SqliteDatabase) {
       description TEXT NOT NULL,
       amount REAL NOT NULL,
       approved INTEGER NOT NULL DEFAULT 0,
+      project_id TEXT NULL,
       created_by TEXT NULL,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
       FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
     )`,
     `CREATE TABLE IF NOT EXISTS inventory_items (
@@ -277,6 +365,7 @@ function ensureSqliteSchema(db: SqliteDatabase) {
       terms TEXT NULL,
       area TEXT NULL,
       payment_method TEXT NULL,
+      down_payment REAL NULL,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
     )`,
@@ -317,6 +406,24 @@ function ensureSqliteSchema(db: SqliteDatabase) {
 
   for (const statement of statements) {
     db.prepare(statement).run();
+  }
+
+  try {
+    db.prepare("ALTER TABLE transactions ADD COLUMN project_id TEXT NULL").run();
+  } catch (error) {
+    // Ignore duplicate column error
+  }
+
+  try {
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_transactions_project_id ON transactions(project_id)").run();
+  } catch (error) {
+    // Ignore error
+  }
+
+  try {
+    db.prepare("ALTER TABLE project_sales ADD COLUMN down_payment REAL NULL").run();
+  } catch (error) {
+    // Ignore duplicate column error
   }
 }
 
@@ -369,13 +476,17 @@ async function ensureMysqlSchema(pool: Pool) {
       description TEXT NOT NULL,
       amount DECIMAL(12,2) NOT NULL,
       approved TINYINT(1) NOT NULL DEFAULT 0,
+      project_id CHAR(36) NULL,
       created_by CHAR(36) NULL,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_transactions_date (date, created_at),
       INDEX idx_transactions_type (type),
       INDEX idx_transactions_created_by (created_by),
+      INDEX idx_transactions_project (project_id),
       CONSTRAINT fk_transactions_user FOREIGN KEY (created_by)
-        REFERENCES users(id) ON DELETE SET NULL
+        REFERENCES users(id) ON DELETE SET NULL,
+      CONSTRAINT fk_transactions_project FOREIGN KEY (project_id)
+        REFERENCES projects(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `);
 
@@ -447,6 +558,7 @@ async function ensureMysqlSchema(pool: Pool) {
       terms TEXT NULL,
       area VARCHAR(191) NULL,
       payment_method VARCHAR(191) NULL,
+      down_payment DECIMAL(12,2) NULL,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_project_sales_project_date (project_id, date),
       CONSTRAINT fk_project_sales_project FOREIGN KEY (project_id)
@@ -486,6 +598,24 @@ async function ensureMysqlSchema(pool: Pool) {
         REFERENCES project_installments(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `);
+
+  try {
+    await pool.query("ALTER TABLE project_sales ADD COLUMN down_payment DECIMAL(12,2) NULL");
+  } catch (error: any) {
+    if (error.code !== 'ER_DUP_FIELDNAME') {
+      // ignore only if column already exists
+    }
+  }
+
+  try {
+    await pool.query("ALTER TABLE transactions ADD COLUMN project_id CHAR(36) NULL");
+    await pool.query("ALTER TABLE transactions ADD CONSTRAINT fk_transactions_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE");
+    await pool.query("CREATE INDEX idx_transactions_project ON transactions(project_id)");
+  } catch (error: any) {
+    if (error.code !== 'ER_DUP_FIELDNAME' && error.code !== 'ER_DUP_KEYNAME') {
+      // ignore
+    }
+  }
 }
 
 async function seedMysqlManager(pool: Pool) {
@@ -510,26 +640,53 @@ export function isSqlitePool(value: unknown): value is SqlitePool {
   );
 }
 
-export function getMysqlPool(): DatabasePool | null {
-  if (hasMysqlConfig()) {
-    if (!mysqlPool) {
-      mysqlPool = mysql.createPool({
-        host: MYSQL_HOST,
-        port: MYSQL_PORT,
-        database: MYSQL_DATABASE,
-        user: MYSQL_USER,
-        password: MYSQL_PASSWORD,
-        waitForConnections: true,
-        connectionLimit: 10,
-        namedPlaceholders: true,
-        charset: "utf8mb4_general_ci",
-      });
-    }
-    return mysqlPool;
+function getMysqlPoolRaw(): Pool | null {
+  if (!hasMysqlConfig()) return null;
+  if (!mysqlPool) {
+    mysqlPool = mysql.createPool({
+      host: MYSQL_HOST,
+      port: MYSQL_PORT,
+      database: MYSQL_DATABASE,
+      user: MYSQL_USER,
+      password: MYSQL_PASSWORD,
+      waitForConnections: true,
+      connectionLimit: 10,
+      namedPlaceholders: true,
+      charset: "utf8mb4_general_ci",
+    });
   }
+  return mysqlPool;
+}
 
+export function getDbPool(): DbPool | null {
+  if (hasMysqlConfig() && !mysqlFailed) {
+    const raw = getMysqlPoolRaw();
+    if (!raw) return null;
+    if (!normalizedPool) {
+      normalizedPool = new MysqlPoolAdapter(raw);
+    }
+    return normalizedPool;
+  }
   try {
-    return ensureSqlitePool();
+    const sqlite = ensureSqlitePool();
+    // Wrap SqlitePool as DbPool via a lightweight proxy
+    const adapter: DbPool = {
+      isSqlite: true,
+      query: (sql, params = []) => sqlite.query(sql, params),
+      getConnection: async () => {
+        const c = await sqlite.getConnection();
+        const proxy: DbConnection = {
+          query: (sql, params = []) => c.query(sql, params),
+          beginTransaction: () => c.beginTransaction(),
+          commit: () => c.commit(),
+          rollback: () => c.rollback(),
+          release: () => c.release(),
+        };
+        return proxy;
+      },
+    };
+    normalizedPool = adapter;
+    return adapter;
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error("[sqlite] failed to create pool", error);
@@ -552,23 +709,30 @@ export async function initializeMysql() {
     initializationPromise = (async () => {
       if (hasMysqlConfig()) {
         try {
-          const pool = getMysqlPool();
-          if (!pool || isSqlitePool(pool)) return false;
-          await ensureMysqlSchema(pool);
-          await seedMysqlManager(pool);
-          return true;
+          const pool = getMysqlPoolRaw();
+          if (pool) {
+            await ensureMysqlSchema(pool);
+            await seedMysqlManager(pool);
+            // eslint-disable-next-line no-console
+            console.log(`[mysql] connected successfully to ${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE}`);
+            return true;
+          }
         } catch (error) {
           // eslint-disable-next-line no-console
-          console.error("[mysql] initialization failed", error);
-          return false;
+          console.error("[mysql] initialization failed, falling back to sqlite", error);
+          mysqlFailed = true;
+          // Reset normalized pool so next call to getDbPool creates sqlite adapter
+          normalizedPool = null;
         }
       }
 
       try {
+        console.log("[sqlite] initializing...");
         const pool = ensureSqlitePool();
         const db = getSqliteDb();
         ensureSqliteSchema(db);
         await seedSqliteManager(pool);
+        console.log("[sqlite] initialized successfully");
         return true;
       } catch (error) {
         // eslint-disable-next-line no-console
@@ -580,8 +744,8 @@ export async function initializeMysql() {
   return initializationPromise;
 }
 
-export async function getInitializedMysqlPool(): Promise<DatabasePool | null> {
+export async function getInitializedMysqlPool(): Promise<DbPool | null> {
   const ready = await initializeMysql();
   if (!ready) return null;
-  return getMysqlPool();
+  return getDbPool();
 }

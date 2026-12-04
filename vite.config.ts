@@ -1,6 +1,7 @@
 import { defineConfig, Plugin } from "vite";
 import react from "@vitejs/plugin-react-swc";
 import path from "path";
+import { pathToFileURL } from "url";
 
 
 
@@ -34,8 +35,10 @@ function expressPlugin(): Plugin {
     name: "express-plugin",
     apply: "serve", // Only apply during development (serve mode)
     async configureServer(server) {
-      const serverPath = path.resolve(__dirname, "server/index.ts");
-      const { createServer } = await import(serverPath);
+      const serverFile = path.resolve(__dirname, "server/index.ts");
+      const serverUrl = pathToFileURL(serverFile).href;
+      const mod = await import(serverUrl);
+      const createServer = mod.createServer || (mod.default && mod.default.createServer);
       const app = createServer();
 
       // Add Express app as middleware to Vite dev server

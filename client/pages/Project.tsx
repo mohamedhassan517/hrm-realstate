@@ -9,6 +9,7 @@ import {
   deleteProject,
   loadProjectSnapshot,
   payInstallment,
+  deleteProjectSale,
 } from "@/services/accounting";
 import type {
   ProjectCost,
@@ -113,7 +114,16 @@ export default function ProjectPage() {
 
   const totals = useMemo(() => {
     const costs = snapshot?.costs.reduce((a, b) => a + b.amount, 0) ?? 0;
-    const sales = snapshot?.sales.reduce((a, b) => a + b.price, 0) ?? 0;
+    const sales = snapshot?.sales.reduce((a, b) => {
+      if (b.paymentMethod === 'تقسيط') {
+        const down = b.downPayment ?? 0;
+        const paidInst = snapshot.installments
+          .filter(i => i.saleId === b.id && i.paid)
+          .reduce((sum, i) => sum + i.amount, 0);
+        return a + down + paidInst;
+      }
+      return a + b.price;
+    }, 0) ?? 0;
     return { costs, sales, profit: sales - costs };
   }, [snapshot]);
 
@@ -259,6 +269,29 @@ export default function ProjectPage() {
     win.document.close();
   };
 
+  const removeSale = async (sale: ProjectSale) => {
+    if (!snapshot || !id) return;
+    if (!canManage) {
+      toast.error("غير مصرح بالحذف");
+      return;
+    }
+    try {
+      await deleteProjectSale(id, sale.id);
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              sales: prev.sales.filter((x) => x.id !== sale.id),
+              installments: prev.installments.filter((i) => i.saleId !== sale.id),
+            }
+          : prev,
+      );
+      toast.success("تم حذف عملية البيع");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "تعذر الحذف";
+      toast.error("فشل حذف عملية البيع", { description: msg });
+    }
+  };
   const printInstallmentsReport = () => {
     if (!snapshot) return;
     const p = snapshot.project;
@@ -268,12 +301,15 @@ export default function ProjectPage() {
     const groupedInstallments = snapshot.installments.reduce((acc, inst) => {
       const key = `${inst.unitNo}-${inst.buyer}`;
       if (!acc[key]) {
+        const sale = snapshot.sales.find(s => s.id === inst.saleId);
+        const downPayment = sale?.downPayment ?? 0;
         acc[key] = {
           unitNo: inst.unitNo,
           buyer: inst.buyer,
+          downPayment,
           installments: [],
-          totalAmount: 0,
-          paidAmount: 0,
+          totalAmount: downPayment,
+          paidAmount: downPayment,
           remainingAmount: 0,
         };
       }
@@ -286,6 +322,7 @@ export default function ProjectPage() {
     }, {} as Record<string, {
       unitNo: string;
       buyer: string;
+      downPayment: number;
       installments: typeof snapshot.installments;
       totalAmount: number;
       paidAmount: number;
@@ -396,6 +433,14 @@ export default function ProjectPage() {
               </tr>
             </thead>
             <tbody>
+              ${group.downPayment > 0 ? `
+              <tr>
+                <td>-</td>
+                <td>${group.downPayment.toLocaleString()} ج.م (مقدم)</td>
+                <td class="paid">مسدد</td>
+                <td>عند التعاقد</td>
+              </tr>
+              ` : ''}
               ${group.installments.sort((a, b) => a.dueDate.localeCompare(b.dueDate)).map(inst => `
                 <tr>
                   <td>${inst.dueDate}</td>
@@ -842,6 +887,12 @@ export default function ProjectPage() {
                       price: "",
                       date: today(),
                       terms: "",
+                    area: "",
+                    paymentMethod: "كاش",
+                    downPayment: "",
+                    monthlyAmount: "",
+                    months: "",
+                    firstDueDate: today(),
                     })
                   }
                   className="rounded-md border px-3 py-2 bg-white"
@@ -856,7 +907,9 @@ export default function ProjectPage() {
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow">
             <h3 className="font-semibold mb-3">التكاليف</h3>
-            <div className="overflow-x-auto">
+            
+            {/* Desktop View */}
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full table-auto border-collapse text-sm text-right">
                 <thead>
                   <tr className="text-right bg-slate-50">
@@ -878,11 +931,33 @@ export default function ProjectPage() {
                 </tbody>
               </table>
             </div>
+
+            {/* Mobile View */}
+            <div className="md:hidden space-y-3">
+              {snapshot.costs.map((c) => (
+                <div key={c.id} className="border border-slate-100 rounded-lg p-3 bg-slate-50">
+                  <div className="flex justify-between items-start mb-2">
+                    <div>
+                      <div className="font-medium text-slate-900">{getCostTypeLabel(c)}</div>
+                      <div className="text-xs text-slate-500">{c.date}</div>
+                    </div>
+                    <div className="font-bold text-slate-900">{c.amount.toLocaleString()} ج.م</div>
+                  </div>
+                  {c.note && (
+                    <div className="text-sm text-slate-600 bg-white p-2 rounded border border-slate-100 mt-2">
+                      {c.note}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow">
             <h3 className="font-semibold mb-3">المبيعات</h3>
-            <div className="overflow-x-auto">
+            
+            {/* Desktop View */}
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full table-auto border-collapse text-sm text-right">
                 <thead>
                   <tr className="text-right bg-slate-50">
@@ -892,6 +967,9 @@ export default function ProjectPage() {
                     <th className="px-3 py-2">المساحة</th>
                     <th className="px-3 py-2">طريقة الدفع</th>
                     <th className="px-3 py-2">السعر</th>
+                    <th className="px-3 py-2">المقدم</th>
+                    <th className="px-3 py-2">المتبقي</th>
+                    <th className="px-3 py-2">تفاصيل التقسيط</th>
                     <th className="px-3 py-2"></th>
                   </tr>
                 </thead>
@@ -904,18 +982,157 @@ export default function ProjectPage() {
                       <td className="px-3 py-2">{s.area ?? "-"}</td>
                       <td className="px-3 py-2">{s.paymentMethod ?? "-"}</td>
                       <td className="px-3 py-2">{s.price.toLocaleString()}</td>
-                      <td className="px-3 py-2 text-right">
+                      <td className="px-3 py-2">
+                        {(() => {
+                          if (s.downPayment !== null && s.downPayment !== undefined) {
+                            return s.downPayment.toLocaleString();
+                          }
+                          const insts = snapshot.installments.filter(i => i.saleId === s.id);
+                          const totalInst = insts.reduce((sum, i) => sum + i.amount, 0);
+                          const down = Math.max(0, s.price - totalInst);
+                          return down.toLocaleString();
+                        })()}
+                      </td>
+                      <td className="px-3 py-2">
+                        {(() => {
+                          const insts = snapshot.installments.filter(i => i.saleId === s.id);
+                          let down = s.downPayment ?? 0;
+                          if ((s.downPayment === null || s.downPayment === undefined) && insts.length > 0) {
+                             const totalInst = insts.reduce((sum, i) => sum + i.amount, 0);
+                             down = Math.max(0, s.price - totalInst);
+                          }
+                          const paidInst = insts.filter(i => i.paid).reduce((sum, i) => sum + i.amount, 0);
+                          if (s.paymentMethod === 'كاش') {
+                            return '0';
+                          }
+                          const remaining = Math.max(0, s.price - down - paidInst);
+                          return remaining.toLocaleString();
+                        })()}
+                      </td>
+                      <td className="px-3 py-2">
+                        {(() => {
+                          const insts = snapshot.installments.filter(i => i.saleId === s.id);
+                          if (!insts.length) return "-";
+                          const months = insts.length;
+                          const monthly = insts[0].amount;
+                          const firstDue = [...insts].sort((a,b)=>a.dueDate.localeCompare(b.dueDate))[0].dueDate;
+                          const paidCount = insts.filter(i=>i.paid).length;
+                          return `(${paidCount}/${months}) شهر — ${monthly.toLocaleString()} ج.م/شهر — أول قسط: ${firstDue}`;
+                        })()}
+                      </td>
+                      <td className="px-3 py-2 text-right space-x-2">
                         <button
                           className="rounded-md bg-slate-900 text-white px-3 py-1"
                           onClick={() => printInvoice(s.id)}
                         >
                           فاتورة
                         </button>
+                        {canManage && (
+                          <button
+                            className="rounded-md bg-red-600 text-white px-3 py-1"
+                            onClick={() => void removeSale(s)}
+                          >
+                            حذف
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+            </div>
+
+            {/* Mobile View */}
+            <div className="md:hidden space-y-4">
+              {snapshot.sales.map((s) => (
+                <div key={s.id} className="border border-slate-200 rounded-lg p-4 bg-white shadow-sm">
+                  <div className="flex justify-between items-start border-b border-slate-100 pb-3 mb-3">
+                    <div>
+                      <div className="font-bold text-slate-900 text-lg">{s.buyer}</div>
+                      <div className="text-sm text-slate-500">وحدة: {s.unitNo}</div>
+                    </div>
+                    <div className="text-right">
+                      <div className="font-bold text-indigo-600">{s.price.toLocaleString()} ج.م</div>
+                      <div className="text-xs text-slate-500">{s.date}</div>
+                    </div>
+                  </div>
+                  
+                  <div className="grid grid-cols-2 gap-3 text-sm mb-3">
+                    <div>
+                      <span className="text-slate-500 block text-xs">طريقة الدفع</span>
+                      <span className="font-medium">{s.paymentMethod ?? "-"}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block text-xs">المساحة</span>
+                      <span className="font-medium">{s.area ?? "-"}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block text-xs">المقدم</span>
+                      <span className="font-medium">
+                        {(() => {
+                          if (s.downPayment !== null && s.downPayment !== undefined) {
+                            return s.downPayment.toLocaleString();
+                          }
+                          const insts = snapshot.installments.filter(i => i.saleId === s.id);
+                          const totalInst = insts.reduce((sum, i) => sum + i.amount, 0);
+                          const down = Math.max(0, s.price - totalInst);
+                          return down.toLocaleString();
+                        })()}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block text-xs">المتبقي</span>
+                      <span className="font-medium text-red-600">
+                        {(() => {
+                          const insts = snapshot.installments.filter(i => i.saleId === s.id);
+                          let down = s.downPayment ?? 0;
+                          if ((s.downPayment === null || s.downPayment === undefined) && insts.length > 0) {
+                             const totalInst = insts.reduce((sum, i) => sum + i.amount, 0);
+                             down = Math.max(0, s.price - totalInst);
+                          }
+                          const paidInst = insts.filter(i => i.paid).reduce((sum, i) => sum + i.amount, 0);
+                          if (s.paymentMethod === 'كاش') {
+                            return '0';
+                          }
+                          const remaining = Math.max(0, s.price - down - paidInst);
+                          return remaining.toLocaleString();
+                        })()}
+                      </span>
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const insts = snapshot.installments.filter(i => i.saleId === s.id);
+                    if (insts.length > 0) {
+                      const months = insts.length;
+                      const monthly = insts[0].amount;
+                      const paidCount = insts.filter(i=>i.paid).length;
+                      return (
+                        <div className="bg-slate-50 p-2 rounded border border-slate-100 text-xs mb-3">
+                          <div className="font-medium mb-1">تفاصيل التقسيط:</div>
+                          <div>({paidCount}/${months}) شهر — {monthly.toLocaleString()} ج.م/شهر</div>
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
+
+                  <button
+                    className="w-full rounded-md bg-slate-900 text-white px-3 py-2 text-sm font-medium"
+                    onClick={() => printInvoice(s.id)}
+                  >
+                    طباعة الفاتورة
+                  </button>
+                  {canManage && (
+                    <button
+                      className="mt-2 w-full rounded-md bg-red-600 text-white px-3 py-2 text-sm font-medium"
+                      onClick={() => void removeSale(s)}
+                    >
+                      حذف البيع
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
           </div>
         </div>
@@ -964,12 +1181,15 @@ export default function ProjectPage() {
                 const groupedInstallments = snapshot.installments.reduce((acc, inst) => {
                   const key = `${inst.unitNo}-${inst.buyer}`;
                   if (!acc[key]) {
+                    const sale = snapshot.sales.find(s => s.id === inst.saleId);
+                    const downPayment = sale?.downPayment ?? 0;
                     acc[key] = {
                       unitNo: inst.unitNo,
                       buyer: inst.buyer,
                       installments: [],
-                      totalAmount: 0,
-                      paidAmount: 0,
+                      downPayment,
+                      totalAmount: downPayment,
+                      paidAmount: downPayment,
                       remainingAmount: 0,
                       nextDueDate: null,
                       nextDueAmount: 0,
@@ -985,6 +1205,7 @@ export default function ProjectPage() {
                   unitNo: string;
                   buyer: string;
                   installments: typeof snapshot.installments;
+                  downPayment: number;
                   totalAmount: number;
                   paidAmount: number;
                   remainingAmount: number;
@@ -1154,9 +1375,16 @@ export default function ProjectPage() {
                       {/* التفاصيل المطوية */}
                       {isExpanded && (
                         <div className="border-t border-slate-200 p-4 bg-slate-50">
-                          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+                          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-4">
                             <div className="bg-white rounded-lg p-3 border">
-                              <div className="text-sm text-slate-600">المبلغ المدفوع</div>
+                              <div className="text-sm text-slate-600">المقدم المدفوع</div>
+                              <div className="text-lg font-bold text-blue-600">
+                                {group.downPayment.toLocaleString()} ج.م
+                              </div>
+                            </div>
+
+                            <div className="bg-white rounded-lg p-3 border">
+                              <div className="text-sm text-slate-600">إجمالي المدفوع</div>
                               <div className="text-lg font-bold text-green-600">
                                 {group.paidAmount.toLocaleString()} ج.م
                               </div>
@@ -1242,7 +1470,9 @@ export default function ProjectPage() {
                           {/* تفاصيل الأقساط */}
                           <div>
                             <div className="text-sm font-medium text-slate-600 mb-2">تفاصيل الأقساط</div>
-                            <div className="overflow-x-auto">
+                            
+                            {/* Desktop View */}
+                            <div className="hidden md:block overflow-x-auto">
                               <table className="w-full table-auto border-collapse text-sm text-right">
                                 <thead>
                                   <tr className="text-right bg-white">
@@ -1310,6 +1540,60 @@ export default function ProjectPage() {
                                   ))}
                                 </tbody>
                               </table>
+                            </div>
+
+                            {/* Mobile View */}
+                            <div className="md:hidden space-y-2">
+                              {group.installments
+                                .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+                                .map((inst) => (
+                                <div key={inst.id} className={`border rounded p-3 ${inst.paid ? 'bg-green-50 border-green-200' : 'bg-white border-slate-200'}`}>
+                                  <div className="flex justify-between items-start mb-2">
+                                    <div>
+                                      <div className="font-medium text-slate-900">استحقاق: {inst.dueDate}</div>
+                                      <div className={`text-xs mt-1 ${inst.paid ? 'text-green-600' : 'text-red-600'}`}>
+                                        {inst.paid ? "مسدد" : "غير مسدد"}
+                                      </div>
+                                    </div>
+                                    <div className="font-bold text-slate-900">{inst.amount.toLocaleString()} ج.م</div>
+                                  </div>
+                                  
+                                  {!inst.paid && (
+                                    <button
+                                      className="w-full mt-2 rounded-md bg-emerald-600 text-white px-3 py-2 text-sm hover:bg-emerald-700 transition-colors flex justify-center items-center gap-2"
+                                      onClick={async () => {
+                                        try {
+                                          const r = await payInstallment(inst.id);
+                                          setSnapshot((prev) =>
+                                            prev
+                                              ? {
+                                                  ...prev,
+                                                  installments: prev.installments.map(
+                                                    (x) =>
+                                                      x.id === inst.id
+                                                        ? r.installment
+                                                        : x,
+                                                  ),
+                                                }
+                                              : prev,
+                                          );
+                                          toast.success("تم تسجيل سداد القسط");
+                                        } catch (e) {
+                                          const msg =
+                                            e instanceof Error
+                                              ? e.message
+                                              : "تعذر السداد";
+                                          toast.error("فشل سداد القسط", {
+                                            description: msg,
+                                          });
+                                        }
+                                      }}
+                                    >
+                                      تسجيل سداد
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
                             </div>
                           </div>
                         </div>

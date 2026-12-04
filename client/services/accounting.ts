@@ -181,6 +181,19 @@ export async function createProjectSale(
   );
 }
 
+export async function deleteProjectSale(
+  projectId: string,
+  saleId: string,
+): Promise<void> {
+  await request<void>(
+    `/api/accounting/projects/${projectId}/sales/${saleId}`,
+    {
+      method: "DELETE",
+      headers: { ...authHeaders() },
+    },
+  );
+}
+
 export async function loadProjectSnapshot(
   id: string,
 ): Promise<ProjectSnapshot | null> {
